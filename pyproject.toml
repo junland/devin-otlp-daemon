@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devin-daemon"
+version = "0.1.0"
+description = "Bounded OpenTelemetry forwarding daemon for Devin session events"
+requires-python = ">=3.10"
+dependencies = [
+    "opentelemetry-sdk==1.46.2",
+    "opentelemetry-exporter-otlp-proto-grpc==1.46.2",
+    "opentelemetry-exporter-otlp-proto-http==1.46.2",
+]
+
+[project.scripts]
+devin-daemon = "devin_daemon.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

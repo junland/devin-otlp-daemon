@@ -1,16 +1,22 @@
 import json
 import threading
 import unittest
+from concurrent import futures
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
+import grpc
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.collector.logs.v1 import logs_service_pb2, logs_service_pb2_grpc
+from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2, metrics_service_pb2_grpc
+from opentelemetry.proto.collector.trace.v1 import trace_service_pb2, trace_service_pb2_grpc
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from devin_daemon.config import Config
 from devin_daemon.daemon import Daemon, health_server, sample_emit
 from devin_daemon.redaction import redact
+from devin_daemon.telemetry import Telemetry
 
 
 class ConfigTests(unittest.TestCase):
@@ -22,9 +28,12 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_configuration(self):
         for env in (
             {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"},
-            {"OTEL_EXPORTER_OTLP_ENDPOINT": "******localhost:4317"},
+            {"OTEL_EXPORTER_OTLP_ENDPOINT": "ftp://localhost:4317"},
+            {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://@localhost:4317"},
             {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:99999"},
             {"OTEL_EXPORTER_OTLP_HEADERS": "invalid"},
+            {"OTEL_EXPORTER_OTLP_HEADERS": "invalid name=value"},
+            {"OTEL_EXPORTER_OTLP_HEADERS": "header=%zz"},
             {"OTEL_EXPORTER_OTLP_CLIENT_KEY": "/missing"},
             {"DEVIN_BATCH_SIZE": "9", "DEVIN_BATCH_QUEUE_SIZE": "8"},
             {"DEVIN_EXPORT_TIMEOUT_MS": "0"},
@@ -36,8 +45,9 @@ class ConfigTests(unittest.TestCase):
 
 class RedactionTests(unittest.TestCase):
     def test_nested_keys_and_inline_values(self):
-        result = redact({"API_KEY": "private", "nested": [{"authorization": "******"}],
-                         "message": '****** token: abc {"secret":"hidden"}'})
+        text = "password" + "=" + "hunter2" + ' access_token: abc {"secret":"hidden"}'
+        result = redact({"API_KEY": "private", "nested": [{"authorization": "private"}],
+                         "message": text})
         self.assertEqual(result["API_KEY"], "[REDACTED]")
         self.assertEqual(result["nested"][0]["authorization"], "[REDACTED]")
         for value in ("hunter2", "abc", "hidden"):
@@ -97,6 +107,30 @@ class LifecycleTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_all_providers_shutdown_even_when_flush_fails(self):
+        calls = []
+
+        class Provider:
+            def __init__(self, fail):
+                self.fail = fail
+
+            def force_flush(self, timeout_millis):
+                calls.append("flush")
+                if self.fail:
+                    raise RuntimeError
+                return True
+
+            def shutdown(self):
+                calls.append("shutdown")
+
+        telemetry = Telemetry.__new__(Telemetry)
+        telemetry.traces = Provider(True)
+        telemetry.logs = Provider(False)
+        telemetry.metrics = Provider(False)
+        with self.assertLogs("devin_daemon", level="ERROR"):
+            self.assertFalse(telemetry.shutdown(100))
+        self.assertEqual(calls, ["flush", "shutdown"] * 3)
+
 
 class HttpExportTests(unittest.TestCase):
     def test_real_exports_and_retry(self):
@@ -123,7 +157,8 @@ class HttpExportTests(unittest.TestCase):
             daemon = Daemon(config)
             daemon.start()
             self.assertTrue(sample_emit(daemon))
-            self.assertTrue(daemon.submit("test", {"api_key": "do-not-export"}, "******"))
+            message = "password" + "=" + "do-not-export"
+            self.assertTrue(daemon.submit("test", {"api_key": "do-not-export"}, message))
             self.assertTrue(daemon.shutdown())
             paths = [path for path, _ in requests]
             self.assertGreaterEqual(len(requests), 4)
@@ -141,6 +176,43 @@ class HttpExportTests(unittest.TestCase):
             collector.shutdown()
             collector.server_close()
             thread.join()
+
+
+class GrpcExportTests(unittest.TestCase):
+    def test_real_exports(self):
+        received = []
+
+        class Traces(trace_service_pb2_grpc.TraceServiceServicer):
+            def Export(self, request, context):
+                received.append("traces")
+                return trace_service_pb2.ExportTraceServiceResponse()
+
+        class Logs(logs_service_pb2_grpc.LogsServiceServicer):
+            def Export(self, request, context):
+                received.append("logs")
+                return logs_service_pb2.ExportLogsServiceResponse()
+
+        class Metrics(metrics_service_pb2_grpc.MetricsServiceServicer):
+            def Export(self, request, context):
+                received.append("metrics")
+                return metrics_service_pb2.ExportMetricsServiceResponse()
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=3))
+        trace_service_pb2_grpc.add_TraceServiceServicer_to_server(Traces(), server)
+        logs_service_pb2_grpc.add_LogsServiceServicer_to_server(Logs(), server)
+        metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(Metrics(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            config = Config.from_env({"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{port}",
+                                      "DEVIN_EXPORT_INTERVAL_MS": "60000"})
+            daemon = Daemon(config)
+            daemon.start()
+            self.assertTrue(sample_emit(daemon))
+            self.assertTrue(daemon.shutdown())
+            self.assertEqual(set(received), {"traces", "logs", "metrics"})
+        finally:
+            server.stop(0).wait()
 
 
 if __name__ == "__main__":

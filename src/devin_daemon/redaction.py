@@ -3,7 +3,7 @@ from collections.abc import Mapping
 
 REDACTED = "[REDACTED]"
 _SENSITIVE = re.compile(r"(api[_-]?key|token|password|authorization|secret)", re.I)
-_INLINE = re.compile(r'(?i)\b(api[_-]?key|token|password|authorization|secret)\b(["\']?\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|(?:bearer\s+)?[^\s,;}]+)')
+_INLINE = re.compile(r'(?i)\b([\w.-]*(?:api[_-]?key|token|password|authorization|secret)[\w.-]*)\b(["\']?\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|(?:bearer\s+)?[^\s,;}]+)')
 
 
 def redact(value):

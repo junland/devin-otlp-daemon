@@ -31,7 +31,7 @@ class Daemon:
 
     def submit(self, name, attributes=None, message="", duration_seconds=None):
         try:
-            if not isinstance(name, str) or not name or not isinstance(message, str) or not isinstance(attributes or {}, dict):
+            if not isinstance(name, str) or not name or not isinstance(message, str) or (attributes is not None and not isinstance(attributes, dict)):
                 raise ValueError
             if duration_seconds is not None and (isinstance(duration_seconds, bool) or not isinstance(duration_seconds, (int, float)) or not math.isfinite(duration_seconds) or duration_seconds < 0):
                 raise ValueError
